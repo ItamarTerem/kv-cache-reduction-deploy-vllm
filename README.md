@@ -28,7 +28,7 @@ only the compact latent is persisted in the cache.
 | Quantization | NVFP4 (4-bit NV float, MARLIN kernels) |
 | Attention | MLA (Multi-head Latent Attention) |
 | Serving stack | vLLM 0.22.1 + TRITON_MLA backend |
-| Hardware | 8 × H100 / A100 95 GiB |
+| Hardware | 8 × NVIDIA RTX PRO 6000 Blackwell (96 GiB each) |
 
 ---
 
@@ -97,14 +97,43 @@ because FP4 with fine-grained per-group scales maintains sufficient dynamic rang
 
 ## Why NVFP4 Doesn't Degrade Quality
 
+### Quantization with LLM Compressor
+
+The model was quantized using [LLM Compressor](https://github.com/vllm-project/llm-compressor),
+the Neural Magic / vLLM quantization toolkit. The process works as follows:
+
+1. **Calibration pass.** A small representative dataset (~512 samples) is run through the
+   original BF16 model. LLM Compressor records the distribution of weights and activations
+   layer by layer.
+
+2. **Scale computation.** For each group of 16 consecutive weights, a BF16 scale factor is
+   computed that maps the group's value range onto the FP4 grid. This is the key quality
+   lever — fine-grained per-group scales mean the quantization error is bounded locally rather
+   than globally across the entire tensor.
+
+3. **GPTQ-style error correction (optional).** LLM Compressor can apply GPTQ, which uses the
+   Hessian of each layer's output loss to redistribute quantization error across weights,
+   further reducing the impact on downstream accuracy.
+
+4. **Serialization.** Quantized weights and scales are saved in the `compressed_tensors`
+   format (safetensors with metadata), which vLLM's MARLIN kernels read directly at load time.
+
+### Why quality is preserved at runtime
+
 NVFP4 (NVIDIA's 4-bit float format) differs from naive INT4:
 
-- Per-group scale factors are stored at BF16 precision, one per 16 weights.
-- The dynamic range covers the typical weight magnitude distribution.
-- vLLM uses MARLIN kernels: weights are dequantized FP4→BF16 **in registers** during each
-  matmul. Full BF16 weights never exist in VRAM simultaneously.
-- At 1T parameters, the model has massive redundancy — small per-weight errors average out
-  across thousands of attention heads and MoE experts.
+- **Per-group BF16 scales.** One scale per 16 weights. The quantization error is local and
+  small — the FP4 grid, when scaled correctly, can represent the weight distribution of a
+  well-trained model with minimal distortion.
+- **Float format, not integer.** FP4 has an exponent bit, giving it a non-uniform grid that
+  better matches the bell-curve distribution of neural network weights compared to INT4's
+  uniform grid.
+- **MARLIN dequantization in registers.** vLLM's MARLIN kernels reconstruct FP4→BF16 weights
+  in GPU registers during each matmul. Full BF16 weights never exist in VRAM — only the
+  compact FP4 + scale representation is stored.
+- **Scale of the model.** At 1T parameters across 61 layers and hundreds of MoE experts,
+  the model has enormous redundancy. Small per-weight quantization errors average out across
+  the many parallel paths, and no single weight has an outsized effect on the output.
 
 ---
 
@@ -112,7 +141,7 @@ NVFP4 (NVIDIA's 4-bit float format) differs from naive INT4:
 
 ### Prerequisites
 
-- 8 × 80 GiB+ NVIDIA GPUs (H100 or A100 recommended)
+- 8 × NVIDIA RTX PRO 6000 Blackwell (96 GiB each, sm120)
 - Linux with CUDA 12.4+
 - HuggingFace token with access to `niraj-runara/Kimi-K2.6-NVFP4`
 
@@ -122,13 +151,16 @@ NVFP4 (NVIDIA's 4-bit float format) differs from naive INT4:
 # 1. Set up Python environment (once per new instance)
 bash scripts/setup_runtime.sh
 
-# 2. Download model weights (~520 GiB)
+# 2. Activate the environment
+source .venv/bin/activate
+
+# 3. Download model weights (~520 GiB)
 MODEL=kimi HF_TOKEN=hf_... bash scripts/download_model.sh
 
-# 3. Start vLLM server
+# 4. Start vLLM server
 bash scripts/deploy_vllm_test.sh baseline
 
-# 4. Run KV cache verification
+# 5. Run KV cache verification
 python tests/verify_kv_relation.py \
     --model-path ./models/Kimi-K2.6-NVFP4 \
     --mode baseline \
