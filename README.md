@@ -93,6 +93,14 @@ began generating mathematically grounded content. NVFP4 quantization preserves o
 because FP4 with fine-grained per-group scales maintains sufficient dynamic range for a
 1T-parameter model where weight redundancy absorbs quantization noise.
 
+**Quick test — query the running server directly:**
+```bash
+curl -s -X POST http://localhost:8000/v1/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "kimi-k2.6", "prompt": "Explain the attention mechanism in transformers:", "max_tokens": 200, "temperature": 0.0}' \
+  | python3 -m json.tool
+```
+
 ---
 
 ## Why NVFP4 Doesn't Degrade Quality
